@@ -1,0 +1,21 @@
+{
+  "name": "backup-watcher",
+  "version": "1.0.0",
+  "description": "Backup watcher for backup file from server to tplink",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "chokidar": "^5.0.0",
+    "dotenv": "^17.4.2",
+    "fs-extra": "^11.3.5",
+    "node-cron": "^4.2.1",
+    "simple-git": "^3.36.0",
+    "ssh2": "^1.17.0",
+    "winston": "^3.19.0"
+  }
+}
