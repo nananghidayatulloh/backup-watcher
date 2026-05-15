@@ -8,90 +8,141 @@ const config = require('./config');
 class BackupProcessor {
     constructor() {
         this.sshClient = new SSHClient();
-        this.processingFiles = new Map(); 
-        this.retryMap = new Map(); 
+        this.processingFiles = new Map();
+        this.retryMap = new Map();
+        
+        // Batch processing untuk file kecil
+        this.batchQueue = [];
+        this.batchTimer = null;
+        this.batchSize = 100;
+        this.batchDelay = 2000;
+        this.batchMaxSizeMB = 10;
     }
     
-
+    /**
+     * Process file dengan batch untuk file kecil
+     */
     async processFile(filePath) {
         const fileName = path.basename(filePath);
+        let fileSize = 0;
         
-        if (this.processingFiles.get(filePath)) {
-            logger.info(`Skipping ${fileName} - already being processed`);
+        try {
+            const stats = fs.statSync(filePath);
+            fileSize = stats.size;
+        } catch (error) {
+            logger.error(`Cannot stat file: ${filePath}`);
             return;
         }
         
-        this.processingFiles.set(filePath, true);
+        const SMALL_FILE_THRESHOLD = 1 * 1024 * 1024; // 1MB
         
-        try {
-            if (!await this.isFileReady(filePath)) {
-                logger.info(`File ${fileName} is still being written, waiting...`);
-                return;
-            }
-            
-            const relativePath = this.getRelativePath(filePath);
-            const remotePath = path.join(config.router.basePath, relativePath).replace(/\\/g, '/');
-            
-            logger.info(`Processing: ${fileName} -> ${remotePath}`);
-            
-            const comparison = await this.sshClient.compareWithRemote(filePath, remotePath);
-            
-            if (comparison.action === 'skip') {
-                logger.info(`Skipping ${fileName}: ${comparison.reason}`);
-                await this.cleanupLocalFile(filePath);
-                return;
-            }
-            
-            if (comparison.action === 'replace') {
-                logger.info(`Replacing ${fileName}: ${comparison.reason}`);
-                await this.sshClient.deleteFile(remotePath);
-            }
-            
-            // Upload file with retry
-            const uploaded = await this.uploadWithRetry(filePath, remotePath);
-            
-            if (uploaded) {
-                logger.info(`Successfully backed up: ${fileName}`);
-                await this.cleanupLocalFile(filePath);
-                this.retryMap.delete(filePath);
-            } else {
-                logger.error(`Failed to backup ${fileName} after ${config.backup.maxRetries} retries`);
-                await this.moveToQuarantine(filePath);
-            }
-            
-        } catch (error) {
-            logger.error(`Error processing ${fileName}: ${error.message}`, { stack: error.stack });
-            await this.moveToQuarantine(filePath);
-        } finally {
-            this.processingFiles.delete(filePath);
+        if (fileSize > SMALL_FILE_THRESHOLD) {
+            await this.processFileDirect(filePath);
+            return;
+        }
+        
+        this.batchQueue.push({
+            path: filePath,
+            name: fileName,
+            size: fileSize,
+            timestamp: Date.now()
+        });
+        
+        const totalBatchSize = this.batchQueue.reduce((sum, f) => sum + f.size, 0);
+        
+        if (this.batchQueue.length >= this.batchSize || totalBatchSize > this.batchMaxSizeMB * 1024 * 1024) {
+            await this.flushBatch();
+        } else {
+            this.scheduleBatchUpload();
         }
     }
     
-
+    async flushBatch() {
+        if (this.batchTimer) {
+            clearTimeout(this.batchTimer);
+            this.batchTimer = null;
+        }
+        
+        if (this.batchQueue.length === 0) return;
+        
+        const batch = [...this.batchQueue];
+        this.batchQueue = [];
+        
+        await this.uploadBatch(batch);
+    }
+    
+    scheduleBatchUpload() {
+        if (this.batchTimer) {
+            clearTimeout(this.batchTimer);
+        }
+        
+        this.batchTimer = setTimeout(async () => {
+            this.batchTimer = null;
+            if (this.batchQueue.length === 0) return;
+            
+            const batch = [...this.batchQueue];
+            this.batchQueue = [];
+            
+            await this.uploadBatch(batch);
+        }, this.batchDelay);
+    }
+    
+    async uploadBatch(files) {
+        if (files.length === 0) return;
+        
+        const totalSizeKB = (files.reduce((a, b) => a + b.size, 0) / 1024).toFixed(1);
+        logger.info(`Batch: ${files.length} files (${totalSizeKB} KB)`);
+        
+        const date = new Date();
+        const remoteDir = `${config.router.basePath}${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}/`;
+        
+        const startTime = Date.now();
+        
+        try {
+            await this.sshClient.uploadBatch(files, remoteDir);
+            
+            const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+            
+            for (const file of files) {
+                await this.cleanupLocalFile(file.path);
+            }
+            
+            logger.info(`Batch done: ${files.length} files in ${elapsed}s`);
+            
+        } catch (error) {
+            logger.error(`Batch failed: ${error.message}`);
+            for (const file of files) {
+                await this.moveToQuarantine(file.path);
+            }
+        }
+    }
+    
     async uploadWithRetry(filePath, remotePath, attempt = 1) {
         const maxRetries = config.backup.maxRetries;
+        const fileSize = fs.statSync(filePath).size;
+        const isLargeFile = fileSize > 10 * 1024 * 1024;
         
         try {
             await this.sshClient.uploadFile(filePath, remotePath);
             
-            // Verify upload
-            if (config.backup.verifyChecksum) {
+            if (config.backup.verifyChecksum && !isLargeFile) {
+                logger.debug(`Verifying checksum for ${path.basename(filePath)}...`);
                 const localChecksum = await this.sshClient.calculateLocalChecksum(filePath);
                 const remoteChecksum = await this.sshClient.getFileChecksum(remotePath);
                 
                 if (localChecksum !== remoteChecksum) {
-                    throw new Error(`Checksum mismatch: local=${localChecksum}, remote=${remoteChecksum}`);
+                    throw new Error(`Checksum mismatch`);
                 }
             }
             
             return true;
             
         } catch (error) {
-            logger.warn(`Upload attempt ${attempt}/${maxRetries} failed for ${path.basename(filePath)}: ${error.message}`);
+            logger.warn(`Upload attempt ${attempt}/${maxRetries} failed: ${error.message}`);
             
             if (attempt < maxRetries) {
-                // tuggu sekitar delay sebelum retry
-                await this.delay(config.backup.retryDelay * attempt);
+                const delayMs = config.backup.retryDelay * (isLargeFile ? 2 : attempt);
+                await this.delay(delayMs);
                 return this.uploadWithRetry(filePath, remotePath, attempt + 1);
             }
             
@@ -99,9 +150,6 @@ class BackupProcessor {
         }
     }
     
-    /**
-     * cek apakah file sudah ada
-     */
     async isFileReady(filePath, timeout = 5000) {
         const startTime = Date.now();
         let lastSize = -1;
@@ -125,20 +173,15 @@ class BackupProcessor {
         return false;
     }
     
-
     getRelativePath(filePath) {
-        let relative = path.relative(config.watchFolder, filePath);
-        
-        // tambah subfolder format tanggal 
+        // Normalize watchFolder path
+        let watchFolder = config.watchFolder.endsWith('/') ? config.watchFolder : config.watchFolder + '/';
+        let relative = filePath.replace(watchFolder, '');
         const date = new Date();
         const datePath = `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
-        
         return path.join(datePath, relative);
     }
     
-    /**
-     * bersihkan local file setelah upload sukses
-     */
     async cleanupLocalFile(filePath) {
         try {
             if (config.backup.deleteAfterSuccess && fs.existsSync(filePath)) {
@@ -150,7 +193,38 @@ class BackupProcessor {
         }
     }
     
+    async processFileDirect(filePath) {
+        const fileName = path.basename(filePath);
+        
+        if (this.processingFiles.get(filePath)) return;
+        this.processingFiles.set(filePath, true);
+        
+        try {
+            const stats = fs.statSync(filePath);
+            const fileSizeMB = (stats.size / 1024 / 1024).toFixed(2);
+            const relativePath = this.getRelativePath(filePath);
+            const remotePath = path.join(config.router.basePath, relativePath).replace(/\\/g, '/');
+            
+            logger.info(`Upload: ${fileName} (${fileSizeMB} MB)`);
+            
+            const startTime = Date.now();
+            await this.sshClient.uploadFile(filePath, remotePath);
+            const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+            
+            logger.info(`Done: ${fileName} (${elapsed}s)`);
+            await this.cleanupLocalFile(filePath);
+            this.retryMap.delete(filePath);
+            
+        } catch (error) {
+            logger.error(`Failed: ${fileName} - ${error.message}`);
+            await this.moveToQuarantine(filePath);
+        } finally {
+            this.processingFiles.delete(filePath);
+        }
 
+        await this.delay(1000);
+    }
+    
     async moveToQuarantine(filePath) {
         try {
             if (!fs.existsSync(config.quarantineFolder)) {
@@ -161,19 +235,17 @@ class BackupProcessor {
             const quarantinePath = path.join(config.quarantineFolder, `${Date.now()}_${fileName}`);
             
             await fs.move(filePath, quarantinePath);
-            logger.info(`Moved failed file to quarantine: ${quarantinePath}`);
+            logger.info(`Moved to quarantine: ${quarantinePath}`);
             
         } catch (error) {
-            logger.error(`Failed to quarantine ${filePath}: ${error.message}`);
+            logger.error(`Failed to quarantine: ${error.message}`);
         }
     }
     
-    /**
-     * Delay helper
-     */
     delay(ms) {
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 }
+
 
 module.exports = BackupProcessor;

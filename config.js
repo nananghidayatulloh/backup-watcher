@@ -19,6 +19,7 @@ module.exports = {
         basePath: process.env.ROUTER_PATH || '/mnt/usb/backup/laravel/',
         sshKey: process.env.ROUTER_SSH_KEY || path.join(process.env.HOME, '.ssh/tplink_backup'),
         port: parseInt(process.env.ROUTER_PORT) || 22,
+        basePath: (process.env.ROUTER_PATH || '/mnt/usb/backup/laravel/').replace(/\/?$/, '/'),
     },
     
     // Backup settings
